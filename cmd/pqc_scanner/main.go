@@ -51,6 +51,7 @@ func run(args []string) error {
 	dnsServer := fs.String("dns-server", "", "DNS server for name and reverse lookups, as ip or ip:port (default: config's dns_server, else the system resolver)")
 	dnsTimeout := fs.Duration("dns-timeout", 3*time.Second, "timeout for each DNS lookup")
 	noReverse := fs.Bool("no-reverse-dns", false, "do not look up DNS names for the addresses found")
+	portsFlag := fs.String("ports", "", "ports for targets that give none, as a list such as 22,443,8000-8100; also replaces the config's top-level ports")
 	timeout := fs.Duration("timeout", time.Second, "per-connection timeout for the port scan")
 	concurrency := fs.Int("concurrency", 256, "maximum connections in flight during the port scan")
 	portsOnly := fs.Bool("ports-only", false, "only list open ports; do not probe services")
@@ -62,25 +63,33 @@ func run(args []string) error {
 	showVersion := fs.Bool("version", false, "print version and exit")
 	verbose := fs.Bool("v", false, "verbose output")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: pqc_scanner [flags]\n\nFlags:\n")
+		fmt.Fprintf(fs.Output(), "Usage: pqc_scanner [flags] [target ...]\n\n%s\n\nFlags:\n", targetHelp)
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(args); err != nil {
+	targetArgs, err := parseArgs(fs, args)
+	if err != nil {
 		return err
 	}
 	if *showVersion {
 		fmt.Println(version)
 		return nil
 	}
-	if fs.NArg() != 0 {
-		fs.Usage()
-		return fmt.Errorf("unexpected arguments: %v", fs.Args())
-	}
 
-	pl, err := loadPlan(*configPath)
+	var portsOverride []int
+	if *portsFlag != "" {
+		if portsOverride, err = config.ParsePorts(*portsFlag); err != nil {
+			return fmt.Errorf("-ports: %w", err)
+		}
+	}
+	pl, err := loadPlan(*configPath, len(targetArgs) > 0, portsOverride)
 	if err != nil {
 		return err
 	}
+	cliHosts, err := parseTargets(targetArgs, pl.ports)
+	if err != nil {
+		return err
+	}
+	pl.hosts = append(pl.hosts, cliHosts...)
 	if *dnsServer != "" {
 		pl.dnsServer = *dnsServer
 	}
@@ -115,7 +124,7 @@ func run(args []string) error {
 				continue
 			}
 		}
-		logf("%s -> %v", h.Name, addrs)
+		logf("%s -> %v on ports %v", h.label(), addrs, h.ports)
 		for _, a := range addrs {
 			for _, port := range h.ports {
 				hostTargets = append(hostTargets, probe.Target{Addr: netip.AddrPortFrom(a, uint16(port)), Name: h.Name})
@@ -259,13 +268,18 @@ type hostPlan struct {
 	ports   []int
 }
 
-// loadPlan reads the config file if one is given; otherwise it plans a
-// scan of this machine's local networks on the default ports.
-func loadPlan(configPath string) (*plan, error) {
+// loadPlan reads the config file if one is given. Otherwise, if there are
+// command-line targets, it plans only those (added by the caller);
+// failing that, it plans a scan of this machine's local networks. ports,
+// if set, replaces the top-level and default ports.
+func loadPlan(configPath string, haveTargets bool, ports []int) (*plan, error) {
 	if configPath != "" {
 		cfg, err := config.Load(configPath)
 		if err != nil {
 			return nil, err
+		}
+		if ports != nil {
+			cfg.Ports = ports
 		}
 		pl := &plan{ports: cfg.Ports, dnsServer: cfg.DNSServer}
 		for _, n := range cfg.Networks {
@@ -276,12 +290,18 @@ func loadPlan(configPath string) (*plan, error) {
 		}
 		return pl, nil
 	}
+	if ports == nil {
+		ports = config.DefaultPorts
+	}
+	if haveTargets {
+		return &plan{ports: ports}, nil
+	}
 	nets, err := netinfo.LocalIPv4Networks()
 	if err != nil {
 		return nil, fmt.Errorf("finding local networks: %w", err)
 	}
 	if len(nets) == 0 {
-		return nil, errors.New("no local IPv4 networks found; use -config to name networks or hosts to scan")
+		return nil, errors.New("no local IPv4 networks found; give targets or use -config")
 	}
-	return &plan{networks: nets, ports: config.DefaultPorts}, nil
+	return &plan{networks: nets, ports: ports}, nil
 }

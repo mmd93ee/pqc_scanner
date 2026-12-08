@@ -13,8 +13,33 @@ make build
 
 ```bash
 ./bin/pqc_scanner                                  # scan this machine's local networks
-./bin/pqc_scanner -config configs/example.json     # scan networks/ports from a config file
+./bin/pqc_scanner -config configs/example.json     # scan networks/hosts/ports from a config file
+./bin/pqc_scanner www.example.com:443              # scan a name and port given on the command line
 ./bin/pqc_scanner -version
+```
+
+### Targets on the command line
+
+Give any number of targets after the flags (flags may also come after targets):
+
+| Target | Meaning |
+|--------|---------|
+| `www.example.com` | a DNS name, on the default ports (or `-ports`) |
+| `www.example.com:443` | a name on one port |
+| `mail.example.com:25,465,587` | a name on a list of ports |
+| `app.example.com:8000-8100` | a name on a range of ports |
+| `www.example.com@192.0.2.10:443` | connect to this address but send the name, e.g. to test a site before DNS points at it |
+| `192.0.2.10:22` | an IP address, without a name |
+| `[2001:db8::1]:443` | an IPv6 address (brackets are needed with a port) |
+
+Names are treated like `hosts` entries in the config: looked up in DNS, and sent
+as the TLS server name (SNI) and HTTP `Host` header. Without `-config` only the
+targets are scanned; with `-config` they are scanned as well as the config's
+networks and hosts.
+
+```bash
+./bin/pqc_scanner -ports 443,8443 www.example.com api.example.com
+./bin/pqc_scanner -config configs/whizzam.net.json www.whizzam.net:443 -json
 ```
 
 With no `-config`, the scanner finds the IPv4 address and subnet mask of every
@@ -61,7 +86,8 @@ Flags:
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `-config` | (none) | JSON config file of networks and ports |
+| `-config` | (none) | JSON config file of networks, hosts and ports |
+| `-ports` | (none) | ports for targets that give none, e.g. `22,443,8000-8100`; also replaces the config's top-level `ports` |
 | `-json` | off | write results as JSON |
 | `-ports-only` | off | only list open ports; skip probing |
 | `-timeout` | `1s` | per-connection timeout for the port scan |

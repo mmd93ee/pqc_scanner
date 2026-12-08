@@ -127,3 +127,18 @@ func TestDNSServerAddr(t *testing.T) {
 		}
 	}
 }
+
+func TestParsePorts(t *testing.T) {
+	got, err := ParsePorts("443, 8443,8000-8002,443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []int{443, 8443, 8000, 8001, 8002}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	for _, bad := range []string{"", "443,", "abc", "0", "10-5", "70000"} {
+		if _, err := ParsePorts(bad); err == nil {
+			t.Errorf("ParsePorts(%q): expected error", bad)
+		}
+	}
+}

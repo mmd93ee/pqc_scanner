@@ -67,7 +67,9 @@ func (h *Host) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// validHostname reports whether name looks like a DNS name.
+// ValidHostname reports whether name looks like a DNS name.
+func ValidHostname(name string) bool { return validHostname(name) }
+
 func validHostname(name string) bool {
 	name = strings.TrimSuffix(name, ".")
 	if name == "" || len(name) > 253 {
@@ -137,6 +139,23 @@ func (pl *PortList) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// ParsePorts parses a comma-separated list of ports and ranges, such as
+// "443,8443,8000-8100", removing duplicates.
+func ParsePorts(s string) ([]int, error) {
+	var out []int
+	for _, part := range strings.Split(s, ",") {
+		if strings.TrimSpace(part) == "" {
+			return nil, fmt.Errorf("invalid port list %q", s)
+		}
+		ports, err := parsePortSpec(part)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ports...)
+	}
+	return dedupe(out), nil
+}
+
 // parsePortSpec parses "443" or "8000-8100" into the ports it covers.
 func parsePortSpec(spec string) ([]int, error) {
 	s := strings.TrimSpace(spec)
@@ -169,7 +188,7 @@ func parsePortSpec(spec string) ([]int, error) {
 
 func checkPort(p int) error {
 	if p < 1 || p > 65535 {
-		return fmt.Errorf("config: port %d out of range 1-65535", p)
+		return fmt.Errorf("port %d out of range 1-65535", p)
 	}
 	return nil
 }
@@ -307,7 +326,7 @@ func (c *Config) Validate() error {
 	}
 	for _, p := range c.Ports {
 		if err := checkPort(p); err != nil {
-			return err
+			return fmt.Errorf("config: %w", err)
 		}
 	}
 	c.Ports = dedupe(c.Ports)
