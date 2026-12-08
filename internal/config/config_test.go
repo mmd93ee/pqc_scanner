@@ -1,0 +1,60 @@
+package config
+
+import (
+	"reflect"
+	"testing"
+)
+
+func TestParse(t *testing.T) {
+	data := []byte(`{
+		"networks": [
+			"192.168.1.17/24",
+			{"network": "10.0.0.0", "subnet": "255.255.255.128"},
+			{"network": "172.16.5.0", "subnet": 28},
+			{"network": "172.16.6.0", "subnet": "/30"}
+		],
+		"ports": [443, 8443, 443]
+	}`)
+	c, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, n := range c.Networks {
+		got = append(got, n.String())
+	}
+	want := []string{"192.168.1.0/24", "10.0.0.0/25", "172.16.5.0/28", "172.16.6.0/30"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("networks = %v, want %v", got, want)
+	}
+	if !reflect.DeepEqual(c.Ports, []int{443, 8443}) {
+		t.Errorf("ports = %v, want [443 8443]", c.Ports)
+	}
+}
+
+func TestParseDefaultPorts(t *testing.T) {
+	c, err := Parse([]byte(`{"networks": ["10.0.0.0/30"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(c.Ports, DefaultPorts) {
+		t.Errorf("ports = %v, want defaults %v", c.Ports, DefaultPorts)
+	}
+}
+
+func TestParseErrors(t *testing.T) {
+	cases := map[string]string{
+		"no networks":      `{"ports": [443]}`,
+		"bad cidr":         `{"networks": ["10.0.0.0/33"]}`,
+		"bad mask":         `{"networks": [{"network": "10.0.0.0", "subnet": "255.0.255.0"}]}`,
+		"missing subnet":   `{"networks": [{"network": "10.0.0.0"}]}`,
+		"bad port":         `{"networks": ["10.0.0.0/30"], "ports": [70000]}`,
+		"unknown field":    `{"networks": ["10.0.0.0/30"], "port": [443]}`,
+		"unknown in entry": `{"networks": [{"network": "10.0.0.0", "subnet": 24, "x": 1}]}`,
+	}
+	for name, in := range cases {
+		if _, err := Parse([]byte(in)); err == nil {
+			t.Errorf("%s: expected error", name)
+		}
+	}
+}
