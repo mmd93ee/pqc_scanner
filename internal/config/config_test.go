@@ -27,7 +27,7 @@ func TestParse(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("networks = %v, want %v", got, want)
 	}
-	if !reflect.DeepEqual(c.Ports, []int{443, 8443}) {
+	if !reflect.DeepEqual(c.Ports, PortList{443, 8443}) {
 		t.Errorf("ports = %v, want [443 8443]", c.Ports)
 	}
 }
@@ -37,7 +37,7 @@ func TestParseDefaultPorts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(c.Ports, DefaultPorts) {
+	if !reflect.DeepEqual([]int(c.Ports), DefaultPorts) {
 		t.Errorf("ports = %v, want defaults %v", c.Ports, DefaultPorts)
 	}
 }
@@ -49,6 +49,13 @@ func TestParseErrors(t *testing.T) {
 		"bad mask":         `{"networks": [{"network": "10.0.0.0", "subnet": "255.0.255.0"}]}`,
 		"missing subnet":   `{"networks": [{"network": "10.0.0.0"}]}`,
 		"bad port":         `{"networks": ["10.0.0.0/30"], "ports": [70000]}`,
+		"port zero":        `{"networks": ["10.0.0.0/30"], "ports": [0]}`,
+		"range reversed":   `{"networks": ["10.0.0.0/30"], "ports": ["100-90"]}`,
+		"range too high":   `{"networks": ["10.0.0.0/30"], "ports": ["65530-65536"]}`,
+		"range garbage":    `{"networks": ["10.0.0.0/30"], "ports": ["80-abc"]}`,
+		"open range":       `{"networks": ["10.0.0.0/30"], "ports": ["80-"]}`,
+		"bool port":        `{"networks": ["10.0.0.0/30"], "ports": [true]}`,
+		"ports not a list": `{"networks": ["10.0.0.0/30"], "ports": "443"}`,
 		"unknown field":    `{"networks": ["10.0.0.0/30"], "port": [443]}`,
 		"unknown in entry": `{"networks": [{"network": "10.0.0.0", "subnet": 24, "x": 1}]}`,
 	}
@@ -56,5 +63,19 @@ func TestParseErrors(t *testing.T) {
 		if _, err := Parse([]byte(in)); err == nil {
 			t.Errorf("%s: expected error", name)
 		}
+	}
+}
+
+func TestParsePortRanges(t *testing.T) {
+	c, err := Parse([]byte(`{
+		"networks": ["10.0.0.0/30"],
+		"ports": [22, "443", "8000-8003", " 9000 - 9001 ", "8002-8004", "65535-65535"]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := PortList{22, 443, 8000, 8001, 8002, 8003, 9000, 9001, 8004, 65535}
+	if !reflect.DeepEqual(c.Ports, want) {
+		t.Errorf("ports = %v, want %v", c.Ports, want)
 	}
 }

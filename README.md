@@ -41,13 +41,15 @@ Output is one line per open port: `address:port<TAB>open`.
     { "network": "10.0.0.0", "subnet": "255.255.255.0" },
     { "network": "172.16.10.0", "subnet": 28 }
   ],
-  "ports": [22, 443, 8443]
+  "ports": [22, 443, "8000-8100", 8443]
 }
 ```
 
 - `networks` (required): a list of networks. Each entry is a CIDR string, or an
   object with `network` and `subnet`, where `subnet` is a dotted mask or a prefix length.
-- `ports` (optional): a list of TCP ports. If left out, the default ports are used.
+- `ports` (optional): a list of TCP ports. Each entry is a port number (`443`)
+  or an inclusive range as a string (`"8000-8100"`). Overlapping entries are
+  scanned once. If left out, the default ports are used.
 
 Unknown fields are rejected so typos are caught.
 
