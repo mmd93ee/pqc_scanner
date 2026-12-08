@@ -45,6 +45,13 @@ func TestParseDefaultPorts(t *testing.T) {
 func TestParseErrors(t *testing.T) {
 	cases := map[string]string{
 		"no networks":      `{"ports": [443]}`,
+		"ip as host":       `{"hosts": ["192.0.2.1"]}`,
+		"bad host name":    `{"hosts": ["not a name"]}`,
+		"empty host":       `{"hosts": [""]}`,
+		"host bad port":    `{"hosts": [{"name": "a.example", "ports": [0]}]}`,
+		"host bad address": `{"hosts": [{"name": "a.example", "address": "nope"}]}`,
+		"host unknown key": `{"hosts": [{"name": "a.example", "port": [443]}]}`,
+		"bad dns server":   `{"hosts": ["a.example"], "dns_server": "dns.example"}`,
 		"bad cidr":         `{"networks": ["10.0.0.0/33"]}`,
 		"bad mask":         `{"networks": [{"network": "10.0.0.0", "subnet": "255.0.255.0"}]}`,
 		"missing subnet":   `{"networks": [{"network": "10.0.0.0"}]}`,
@@ -77,5 +84,46 @@ func TestParsePortRanges(t *testing.T) {
 	want := PortList{22, 443, 8000, 8001, 8002, 8003, 9000, 9001, 8004, 65535}
 	if !reflect.DeepEqual(c.Ports, want) {
 		t.Errorf("ports = %v, want %v", c.Ports, want)
+	}
+}
+
+func TestParseHosts(t *testing.T) {
+	c, err := Parse([]byte(`{
+		"hosts": [
+			"WWW.Example.com.",
+			{"name": "api.example.com", "ports": [8443, "9000-9001"]},
+			{"name": "staging.example.com", "address": "127.0.0.1"}
+		],
+		"ports": [443],
+		"dns_server": "192.0.2.53"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Networks) != 0 || len(c.Hosts) != 3 {
+		t.Fatalf("networks = %v, hosts = %v", c.Networks, c.Hosts)
+	}
+	if c.Hosts[0].Name != "www.example.com" {
+		t.Errorf("name = %q, want lower case without trailing dot", c.Hosts[0].Name)
+	}
+	if got := c.HostPorts(c.Hosts[0]); !reflect.DeepEqual(got, []int{443}) {
+		t.Errorf("www ports = %v, want top-level [443]", got)
+	}
+	if got := c.HostPorts(c.Hosts[1]); !reflect.DeepEqual(got, []int{8443, 9000, 9001}) {
+		t.Errorf("api ports = %v", got)
+	}
+	if c.Hosts[2].Address.String() != "127.0.0.1" {
+		t.Errorf("address = %v", c.Hosts[2].Address)
+	}
+	if addr, _ := DNSServerAddr(c.DNSServer); addr != "192.0.2.53:53" {
+		t.Errorf("dns server = %q, want 192.0.2.53:53", addr)
+	}
+}
+
+func TestDNSServerAddr(t *testing.T) {
+	for in, want := range map[string]string{"": "", "10.0.0.1": "10.0.0.1:53", "10.0.0.1:5353": "10.0.0.1:5353", "::1": "[::1]:53", "[::1]:5353": "[::1]:5353"} {
+		if got, err := DNSServerAddr(in); err != nil || got != want {
+			t.Errorf("DNSServerAddr(%q) = %q, %v; want %q", in, got, err, want)
+		}
 	}
 }

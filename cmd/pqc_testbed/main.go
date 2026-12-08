@@ -11,6 +11,7 @@
 //	pqc_testbed -profile no-pq-kex -port-offset 10000 -write-config testbed.json
 //	pqc_testbed -serve 9443=https:legacy-tls,9022=ssh:pq-ok,9025=smtp:plaintext
 //	pqc_testbed -matrix 20000
+//	pqc_testbed -port-offset 10000 -vhost pq.test=pq-ok,old.test=legacy-tls -write-config vhosts.json
 package main
 
 import (
@@ -53,6 +54,7 @@ func run(args []string) error {
 	offset := fs.Int("port-offset", 0, "add this to every standard port (e.g. 10000 puts HTTPS on 10443)")
 	serve := fs.String("serve", "", "run only these services: comma-separated port=protocol[:profile]")
 	matrix := fs.Int("matrix", 0, "run every profile at once from this base port: profile N gets https, ssh and smtp on base+10N, +1 and +2")
+	vhostFlag := fs.String("vhost", "", "host several named sites on each https service, chosen by TLS SNI and HTTP Host like a reverse proxy: comma-separated name=profile")
 	writeConfig := fs.String("write-config", "", "write a pqc_scanner config file for the running services to this path")
 	list := fs.Bool("list", false, "list profiles and protocols, then exit")
 	fs.Usage = func() {
@@ -93,6 +95,11 @@ func run(args []string) error {
 		return err
 	}
 
+	vhosts, err := parseVhosts(*vhostFlag)
+	if err != nil {
+		return err
+	}
+
 	var running []*testbed.Instance
 	defer func() {
 		for _, in := range running {
@@ -101,7 +108,12 @@ func run(args []string) error {
 	}()
 	for _, s := range specs {
 		addr := net.JoinHostPort(*listen, strconv.Itoa(s.port))
-		in, err := testbed.Start(addr, s.protocol, s.profile)
+		var in *testbed.Instance
+		if s.protocol == "https" && len(vhosts) > 0 && !s.profile.Plaintext {
+			in, err = testbed.StartVirtual(addr, s.protocol, s.profile, vhosts)
+		} else {
+			in, err = testbed.Start(addr, s.protocol, s.profile)
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "skipping %s %s: %v%s\n", addr, s.protocol, err, bindHint(err, s.port))
 			continue
@@ -113,8 +125,14 @@ func run(args []string) error {
 	}
 
 	printRunning(running)
+	if len(vhosts) > 0 {
+		fmt.Println("\nVirtual hosts on each https service (by TLS SNI and HTTP Host):")
+		for _, name := range sortedKeys(vhosts) {
+			fmt.Printf("  %s -> %s\n", name, vhosts[name].Name)
+		}
+	}
 	if *writeConfig != "" {
-		if err := writeScannerConfig(*writeConfig, *listen, running); err != nil {
+		if err := writeScannerConfig(*writeConfig, *listen, running, vhosts); err != nil {
 			return err
 		}
 		fmt.Printf("\nWrote scanner config to %s\n", *writeConfig)
@@ -230,25 +248,74 @@ func printRunning(running []*testbed.Instance) {
 	}
 }
 
-func writeScannerConfig(path, listen string, running []*testbed.Instance) error {
+func writeScannerConfig(path, listen string, running []*testbed.Instance, vhosts map[string]*testbed.Profile) error {
 	bits := 32
 	if strings.Contains(listen, ":") {
 		bits = 128
 	}
-	var ports []int
+	var ports, httpsPorts []int
 	for _, in := range running {
 		_, portStr, _ := net.SplitHostPort(in.Addr)
 		port, _ := strconv.Atoi(portStr)
 		ports = append(ports, port)
+		if in.Protocol == "https" && !in.Profile.Plaintext {
+			httpsPorts = append(httpsPorts, port)
+		}
 	}
 	sort.Ints(ports)
+	sort.Ints(httpsPorts)
 	cfg := map[string]any{
 		"networks": []string{fmt.Sprintf("%s/%d", listen, bits)},
 		"ports":    ports,
+	}
+	// The names do not exist in DNS, so point them at the testbed.
+	if len(vhosts) > 0 && len(httpsPorts) > 0 {
+		var hosts []map[string]any
+		for _, name := range sortedKeys(vhosts) {
+			hosts = append(hosts, map[string]any{"name": name, "address": listen, "ports": httpsPorts})
+		}
+		cfg["hosts"] = hosts
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(path, append(data, '\n'), 0o644)
+}
+
+// parseVhosts parses "pq.test=pq-ok,old.test=legacy-tls".
+func parseVhosts(s string) (map[string]*testbed.Profile, error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, nil
+	}
+	out := map[string]*testbed.Profile{}
+	for _, item := range strings.Split(s, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		name, profName, ok := strings.Cut(item, "=")
+		name = strings.ToLower(strings.TrimSpace(name))
+		if !ok || name == "" {
+			return nil, fmt.Errorf("-vhost entry %q: want name=profile", item)
+		}
+		p, err := testbed.Lookup(strings.TrimSpace(profName))
+		if err != nil {
+			return nil, fmt.Errorf("-vhost entry %q: %w", item, err)
+		}
+		if p.Plaintext {
+			return nil, fmt.Errorf("-vhost entry %q: virtual hosts need TLS; plaintext cannot be used", item)
+		}
+		out[name] = p
+	}
+	return out, nil
+}
+
+func sortedKeys(m map[string]*testbed.Profile) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

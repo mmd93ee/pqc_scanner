@@ -13,16 +13,28 @@ func WriteText(w io.Writer, results []Result) {
 			fmt.Fprintln(w)
 		}
 		head := fmt.Sprintf("%s  %s", r.Addr, r.Service)
+		switch {
+		case r.Hostname != "" && !r.Addr.IsValid():
+			head = fmt.Sprintf("%s  %s", r.Hostname, r.Service)
+		case r.Hostname != "":
+			head = fmt.Sprintf("%s (%s)  %s", r.Hostname, r.Addr, r.Service)
+		}
 		if r.Server != "" {
 			head += fmt.Sprintf("  (Server: %s)", r.Server)
 		}
 		fmt.Fprintln(w, head)
+		if len(r.ReverseDNS) > 0 {
+			fmt.Fprintf(w, "  Reverse DNS: %s\n", strings.Join(r.ReverseDNS, ", "))
+		}
 		if r.Banner != "" {
 			fmt.Fprintf(w, "  Banner:      %s\n", r.Banner)
 		}
 		if t := r.TLS; t != nil {
 			if t.StartTLS != "" {
 				fmt.Fprintf(w, "  Upgrade:     %s\n", t.StartTLS)
+			}
+			if t.ServerName != "" {
+				fmt.Fprintf(w, "  SNI:         %s\n", t.ServerName)
 			}
 			for _, v := range t.Versions {
 				if v.Supported {

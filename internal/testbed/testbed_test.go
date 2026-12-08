@@ -72,7 +72,7 @@ func TestEveryProfileOnEveryProtocol(t *testing.T) {
 
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
-				r := probe.Probe(ctx, netip.MustParseAddrPort(in.Addr), probe.Options{
+				r := probe.Probe(ctx, probe.Target{Addr: netip.MustParseAddrPort(in.Addr)}, probe.Options{
 					Timeout:       5 * time.Second,
 					BannerTimeout: 300 * time.Millisecond,
 				})
@@ -140,5 +140,40 @@ func TestLookup(t *testing.T) {
 	}
 	if ProfileNames()[0] != "pq-ok" {
 		t.Error("pq-ok should be listed first")
+	}
+}
+
+// TestVirtualHosts checks that one https service gives each name its own
+// profile, and that the scanner reaches them by name.
+func TestVirtualHosts(t *testing.T) {
+	in, err := StartVirtual("127.0.0.1:0", "https", Profiles["no-pq-kex"], map[string]*Profile{
+		"pq.example.test":     Profiles["pq-ok"],
+		"legacy.example.test": Profiles["legacy-tls"],
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	ap := netip.MustParseAddrPort(in.Addr)
+	opts := probe.Options{Timeout: 5 * time.Second, BannerTimeout: 300 * time.Millisecond}
+
+	pq := probe.Probe(context.Background(), probe.Target{Addr: ap, Name: "pq.example.test"}, opts)
+	if pq.Server != "pqc_testbed (pq-ok)" || !pq.TLS.PostQuantumKeyExchange || !*pq.TLS.CertificateMatchesName {
+		t.Errorf("pq.example.test: server %q, tls %+v", pq.Server, pq.TLS)
+	}
+	legacy := probe.Probe(context.Background(), probe.Target{Addr: ap, Name: "legacy.example.test"}, opts)
+	if legacy.Server != "pqc_testbed (legacy-tls)" || !strings.Contains(strings.Join(legacy.Notes, "\n"), "TLS 1.0 is enabled") {
+		t.Errorf("legacy.example.test: server %q, notes %v", legacy.Server, legacy.Notes)
+	}
+	def := probe.Probe(context.Background(), probe.Target{Addr: ap}, opts)
+	if def.Server != "pqc_testbed (no-pq-kex)" || def.TLS.PostQuantumKeyExchange {
+		t.Errorf("no name: server %q, pq %v", def.Server, def.TLS.PostQuantumKeyExchange)
+	}
+
+	if _, err := StartVirtual("127.0.0.1:0", "ssh", Profiles["pq-ok"], map[string]*Profile{"a.test": Profiles["pq-ok"]}); err == nil {
+		t.Error("expected error for virtual hosts on ssh")
+	}
+	if _, err := StartVirtual("127.0.0.1:0", "https", Profiles["pq-ok"], map[string]*Profile{"a.test": Profiles["plaintext"]}); err == nil {
+		t.Error("expected error for a plaintext virtual host")
 	}
 }

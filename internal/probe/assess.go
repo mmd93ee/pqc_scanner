@@ -64,6 +64,11 @@ func assess(r *Result) []string {
 				add("Certificate expired on %s", c.NotAfter.Format("2006-01-02"))
 			}
 		}
+		if t.CertificateMatchesName != nil && !*t.CertificateMatchesName {
+			add("Certificate does not cover %s", t.ServerName)
+		} else if t.CertificateTrusted != nil && !*t.CertificateTrusted {
+			add("Certificate is not trusted: %s", t.TrustError)
+		}
 
 	case r.Service == "http":
 		add("Unencrypted HTTP")

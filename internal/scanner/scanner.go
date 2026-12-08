@@ -78,6 +78,37 @@ func (s *Scanner) Scan(ctx context.Context, networks []netip.Prefix, ports []int
 		total += c
 	}
 
+	return s.run(ctx, func(yield func(netip.AddrPort) bool) {
+		for _, n := range networks {
+			for addr := range Hosts(n) {
+				for _, p := range ports {
+					if !yield(netip.AddrPortFrom(addr, uint16(p))) {
+						return
+					}
+				}
+			}
+		}
+	})
+}
+
+// ScanAddrs connects to each of addrs and returns the open ones, sorted.
+// Duplicates are checked once.
+func (s *Scanner) ScanAddrs(ctx context.Context, addrs []netip.AddrPort) ([]Finding, error) {
+	seen := make(map[netip.AddrPort]bool, len(addrs))
+	return s.run(ctx, func(yield func(netip.AddrPort) bool) {
+		for _, ap := range addrs {
+			if !seen[ap] {
+				seen[ap] = true
+				if !yield(ap) {
+					return
+				}
+			}
+		}
+	})
+}
+
+// run checks every address from feed with a pool of workers.
+func (s *Scanner) run(ctx context.Context, feed func(yield func(netip.AddrPort) bool)) ([]Finding, error) {
 	targets := make(chan netip.AddrPort)
 	var (
 		mu       sync.Mutex
@@ -98,17 +129,13 @@ func (s *Scanner) Scan(ctx context.Context, networks []netip.Prefix, ports []int
 		}()
 	}
 
-feed:
-	for _, n := range networks {
-		for addr := range Hosts(n) {
-			for _, p := range ports {
-				select {
-				case targets <- netip.AddrPortFrom(addr, uint16(p)):
-				case <-ctx.Done():
-					break feed
-				}
-			}
+	for ap := range feed {
+		select {
+		case targets <- ap:
+			continue
+		case <-ctx.Done():
 		}
+		break
 	}
 	close(targets)
 	wg.Wait()

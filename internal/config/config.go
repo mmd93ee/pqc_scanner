@@ -17,12 +17,89 @@ import (
 // TCP ports for services that use TLS or SSH.
 var DefaultPorts = []int{22, 443, 465, 636, 993, 995, 8443}
 
-// Config is the scanner configuration read from a JSON file.
+// Config is the scanner configuration read from a JSON file. At least one
+// of Networks and Hosts must be given.
 type Config struct {
 	// Networks are the networks to scan.
 	Networks []Network `json:"networks"`
-	// Ports are the TCP ports to scan on every host.
+	// Hosts are DNS names to scan. Each is looked up and its addresses
+	// scanned, and the name is sent as the TLS server name (SNI) and the
+	// HTTP Host header, so services behind a proxy that routes by name
+	// are reached.
+	Hosts []Host `json:"hosts"`
+	// Ports are the TCP ports to scan on every network, and on every host
+	// that does not list its own.
 	Ports PortList `json:"ports"`
+	// DNSServer is the DNS server for name and reverse lookups, as
+	// "ip" or "ip:port". Empty means the system resolver.
+	DNSServer string `json:"dns_server"`
+}
+
+// Host is a DNS name to scan. In JSON it is either a name string
+// ("www.example.com") or an object:
+//
+//	{"name": "www.example.com", "ports": [443, "8000-8100"], "address": "192.0.2.10"}
+//
+// ports overrides the top-level ports for this host. address skips the
+// DNS lookup and connects there instead, still sending the name, which is
+// useful for testing a site before DNS points at it.
+type Host struct {
+	Name    string     `json:"name"`
+	Ports   PortList   `json:"ports,omitempty"`
+	Address netip.Addr `json:"address,omitempty"`
+}
+
+// UnmarshalJSON accepts a name string or an object.
+func (h *Host) UnmarshalJSON(data []byte) error {
+	data = bytes.TrimSpace(data)
+	if len(data) > 0 && data[0] == '"' {
+		*h = Host{}
+		return json.Unmarshal(data, &h.Name)
+	}
+	type plain Host
+	var v plain
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&v); err != nil {
+		return fmt.Errorf("invalid host entry: %w", err)
+	}
+	*h = Host(v)
+	return nil
+}
+
+// validHostname reports whether name looks like a DNS name.
+func validHostname(name string) bool {
+	name = strings.TrimSuffix(name, ".")
+	if name == "" || len(name) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// DNSServerAddr returns the DNS server as host:port, adding port 53 if
+// none is given, or "" for the system resolver.
+func DNSServerAddr(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", nil
+	}
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap.String(), nil
+	}
+	if a, err := netip.ParseAddr(s); err == nil {
+		return netip.AddrPortFrom(a, 53).String(), nil
+	}
+	return "", fmt.Errorf("invalid DNS server %q: want an IP address, optionally with :port", s)
 }
 
 // PortList is a list of TCP ports. In JSON each entry is a port number
@@ -220,8 +297,8 @@ func Parse(data []byte) (*Config, error) {
 
 // Validate checks that the config is usable.
 func (c *Config) Validate() error {
-	if len(c.Networks) == 0 {
-		return errors.New(`config: "networks" must list at least one network`)
+	if len(c.Networks) == 0 && len(c.Hosts) == 0 {
+		return errors.New(`config: list at least one entry in "networks" or "hosts"`)
 	}
 	for _, n := range c.Networks {
 		if !n.Prefix.IsValid() {
@@ -234,7 +311,37 @@ func (c *Config) Validate() error {
 		}
 	}
 	c.Ports = dedupe(c.Ports)
+	for i := range c.Hosts {
+		h := &c.Hosts[i]
+		h.Name = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h.Name), "."))
+		if _, err := netip.ParseAddr(h.Name); err == nil {
+			return fmt.Errorf(`config: host %q is an IP address; put it in "networks" as %s/32, or give a name`, h.Name, h.Name)
+		}
+		if !validHostname(h.Name) {
+			return fmt.Errorf("config: invalid host name %q", h.Name)
+		}
+		for _, p := range h.Ports {
+			if err := checkPort(p); err != nil {
+				return fmt.Errorf("config: host %s: %w", h.Name, err)
+			}
+		}
+		h.Ports = dedupe(h.Ports)
+		if h.Address.IsValid() {
+			h.Address = h.Address.Unmap()
+		}
+	}
+	if _, err := DNSServerAddr(c.DNSServer); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
 	return nil
+}
+
+// HostPorts returns the ports to scan on h: its own, or the top-level ones.
+func (c *Config) HostPorts(h Host) []int {
+	if len(h.Ports) > 0 {
+		return h.Ports
+	}
+	return c.Ports
 }
 
 func dedupe(ports []int) []int {

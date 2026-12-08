@@ -20,15 +20,24 @@ var (
 	certCache = map[string]*tls.Config{}
 )
 
-// TLSConfig returns the server TLS configuration for p, generating its
-// certificate on first use.
-func (p *Profile) TLSConfig() (*tls.Config, error) {
+// DefaultName is the certificate name used when a profile is not serving
+// a particular host name.
+func (p *Profile) DefaultName() string { return p.Name + ".pqc-testbed.local" }
+
+// TLSConfig returns the server TLS configuration for p with a certificate
+// for its default name.
+func (p *Profile) TLSConfig() (*tls.Config, error) { return p.TLSConfigFor(p.DefaultName()) }
+
+// TLSConfigFor returns the server TLS configuration for p with a
+// certificate for name, generating it on first use.
+func (p *Profile) TLSConfigFor(name string) (*tls.Config, error) {
 	certMu.Lock()
 	defer certMu.Unlock()
-	if cfg, ok := certCache[p.Name]; ok {
+	key := p.Name + "|" + name
+	if cfg, ok := certCache[key]; ok {
 		return cfg, nil
 	}
-	cert, err := makeCert(p.Name+".pqc-testbed.local", p.Cert)
+	cert, err := makeCert(name, p.Cert)
 	if err != nil {
 		return nil, fmt.Errorf("profile %s: %w", p.Name, err)
 	}
@@ -39,7 +48,7 @@ func (p *Profile) TLSConfig() (*tls.Config, error) {
 		CurvePreferences: p.Groups,
 		CipherSuites:     p.CipherSuites,
 	}
-	certCache[p.Name] = cfg
+	certCache[key] = cfg
 	return cfg, nil
 }
 

@@ -23,16 +23,21 @@ import (
 
 var testOpts = Options{Timeout: 3 * time.Second, BannerTimeout: 300 * time.Millisecond}
 
-func addrOf(t *testing.T, a string) netip.AddrPort {
+func addrOf(t *testing.T, a string) Target {
 	t.Helper()
 	ap, err := netip.ParseAddrPort(a)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ap
+	return Target{Addr: ap}
 }
 
 func selfSignedCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	return certFor(t, "test.local")
+}
+
+func certFor(t *testing.T, name string) tls.Certificate {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -40,10 +45,10 @@ func selfSignedCert(t *testing.T) tls.Certificate {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "test.local"},
+		Subject:      pkix.Name{CommonName: name},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(24 * time.Hour),
-		DNSNames:     []string{"test.local"},
+		DNSNames:     []string{name},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -310,8 +315,70 @@ func TestProbeSilent(t *testing.T) {
 func TestProbeAllKeepsOrder(t *testing.T) {
 	a := serve(t, func(c net.Conn) { io.WriteString(c, "SSH-2.0-x\r\n") })
 	b := serve(t, func(c net.Conn) { io.WriteString(c, "+OK pop ready\r\n") })
-	rs := ProbeAll(context.Background(), []netip.AddrPort{addrOf(t, a), addrOf(t, b)}, testOpts, 2)
+	rs := ProbeAll(context.Background(), []Target{addrOf(t, a), addrOf(t, b)}, testOpts, 2)
 	if rs[0].Service != "ssh" || rs[1].Service != "pop3" {
 		t.Fatalf("services = %q, %q", rs[0].Service, rs[1].Service)
+	}
+}
+
+// TestProbeByName checks that the name is sent as SNI and Host header, so a
+// server hosting several sites returns the right certificate and page.
+func TestProbeByName(t *testing.T) {
+	certs := map[string]tls.Certificate{
+		"pq.example.test":     certFor(t, "pq.example.test"),
+		"legacy.example.test": certFor(t, "legacy.example.test"),
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "site-"+r.Host)
+	}))
+	srv.TLS = &tls.Config{
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+			switch hello.ServerName {
+			case "legacy.example.test":
+				cfg.MaxVersion = tls.VersionTLS12
+			case "pq.example.test":
+			default:
+				cfg.CurvePreferences = []tls.CurveID{tls.X25519}
+			}
+			if c, ok := certs[hello.ServerName]; ok {
+				cfg.Certificates = []tls.Certificate{c}
+			} else {
+				cfg.Certificates = []tls.Certificate{certFor(t, "default.example.test")}
+			}
+			return cfg, nil
+		},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+	ap := addrOf(t, srv.Listener.Addr().String()).Addr
+
+	pq := Probe(context.Background(), Target{Addr: ap, Name: "pq.example.test"}, testOpts)
+	if pq.Hostname != "pq.example.test" || pq.Server != "site-pq.example.test" {
+		t.Errorf("pq: hostname %q server %q", pq.Hostname, pq.Server)
+	}
+	if !pq.TLS.PostQuantumKeyExchange || pq.TLS.ServerName != "pq.example.test" {
+		t.Errorf("pq: tls = %+v", pq.TLS)
+	}
+	if pq.TLS.Certificate.Subject != "CN=pq.example.test" || !*pq.TLS.CertificateMatchesName {
+		t.Errorf("pq: certificate %q, matches %v", pq.TLS.Certificate.Subject, *pq.TLS.CertificateMatchesName)
+	}
+	if *pq.TLS.CertificateTrusted || !hasNote(pq, "not trusted") {
+		t.Errorf("pq: self-signed certificate should be untrusted; notes %v", pq.Notes)
+	}
+
+	legacy := Probe(context.Background(), Target{Addr: ap, Name: "legacy.example.test"}, testOpts)
+	if legacy.Server != "site-legacy.example.test" || !hasNote(legacy, "TLS 1.3 is not supported") {
+		t.Errorf("legacy: server %q notes %v", legacy.Server, legacy.Notes)
+	}
+
+	other := Probe(context.Background(), Target{Addr: ap, Name: "other.example.test"}, testOpts)
+	if !hasNote(other, "does not cover other.example.test") || other.TLS.PostQuantumKeyExchange {
+		t.Errorf("other: notes %v", other.Notes)
+	}
+
+	noName := Probe(context.Background(), Target{Addr: ap}, testOpts)
+	if noName.TLS.CertificateMatchesName != nil || noName.TLS.CertificateTrusted != nil {
+		t.Error("no name: certificate should not be checked against a name")
 	}
 }

@@ -27,6 +27,13 @@ type TLSInfo struct {
 	// post-quantum key exchange (X25519MLKEM768).
 	PostQuantumKeyExchange bool      `json:"post_quantum_key_exchange"`
 	Certificate            *CertInfo `json:"certificate,omitempty"`
+	// ServerName is the name sent with SNI, if any.
+	ServerName string `json:"server_name,omitempty"`
+	// When a server name was sent, whether the certificate covers it and
+	// whether it chains to a trusted root (system roots).
+	CertificateMatchesName *bool  `json:"certificate_matches_name,omitempty"`
+	CertificateTrusted     *bool  `json:"certificate_trusted,omitempty"`
+	TrustError             string `json:"trust_error,omitempty"`
 }
 
 // VersionResult is the outcome of offering a single TLS version.
@@ -93,13 +100,15 @@ var insecureSuite = func() map[uint16]bool {
 	return m
 }()
 
-func tlsConfig(minV, maxV uint16) *tls.Config {
+func (p *prober) tlsConfig(minV, maxV uint16) *tls.Config {
 	return &tls.Config{
 		// The scanner inspects certificates; it does not trust them.
 		InsecureSkipVerify: true,
-		MinVersion:         minV,
-		MaxVersion:         maxV,
-		CipherSuites:       allSuites,
+		// Send the DNS name, if any, so name-based proxies pick the right site.
+		ServerName:   p.name,
+		MinVersion:   minV,
+		MaxVersion:   maxV,
+		CipherSuites: allSuites,
 	}
 }
 
@@ -136,25 +145,40 @@ func (p *prober) tryHandshake(ctx context.Context, st *startTLS, cfg *tls.Config
 // probeTLS checks whether the port speaks TLS (after st's upgrade, if
 // given) and, if so, which versions and groups it supports.
 func (p *prober) probeTLS(ctx context.Context, st *startTLS) (*TLSInfo, error) {
-	tc, err := p.handshake(ctx, st, tlsConfig(tls.VersionTLS10, tls.VersionTLS13))
+	tc, err := p.handshake(ctx, st, p.tlsConfig(tls.VersionTLS10, tls.VersionTLS13))
 	if err != nil {
 		return nil, err
 	}
 	state := tc.ConnectionState()
 	tc.Close()
 
-	info := &TLSInfo{}
+	info := &TLSInfo{ServerName: p.name}
 	if st != nil {
 		info.StartTLS = st.name
 	}
 	if len(state.PeerCertificates) > 0 {
-		info.Certificate = certInfo(state.PeerCertificates[0])
+		leaf := state.PeerCertificates[0]
+		info.Certificate = certInfo(leaf)
+		if p.name != "" {
+			matches := leaf.VerifyHostname(p.name) == nil
+			info.CertificateMatchesName = &matches
+			inter := x509.NewCertPool()
+			for _, c := range state.PeerCertificates[1:] {
+				inter.AddCert(c)
+			}
+			_, err := leaf.Verify(x509.VerifyOptions{DNSName: p.name, Intermediates: inter})
+			trusted := err == nil
+			info.CertificateTrusted = &trusted
+			if err != nil {
+				info.TrustError = err.Error()
+			}
+		}
 	}
 
 	var highest uint16
 	for _, v := range tlsVersions {
 		vr := VersionResult{Version: tls.VersionName(v)}
-		if s, ok := p.tryHandshake(ctx, st, tlsConfig(v, v)); ok {
+		if s, ok := p.tryHandshake(ctx, st, p.tlsConfig(v, v)); ok {
 			vr.Supported = true
 			vr.CipherSuite = tls.CipherSuiteName(s.CipherSuite)
 			vr.Insecure = insecureSuite[s.CipherSuite]
@@ -169,7 +193,7 @@ func (p *prober) probeTLS(ctx context.Context, st *startTLS) (*TLSInfo, error) {
 	// Offer one group at a time. Below TLS 1.3, only offer ECDHE suites
 	// so a non-ECDHE suite cannot make every group look supported.
 	for _, g := range tlsGroups {
-		cfg := tlsConfig(highest, highest)
+		cfg := p.tlsConfig(highest, highest)
 		cfg.CurvePreferences = []tls.CurveID{g.id}
 		if highest < tls.VersionTLS13 {
 			cfg.CipherSuites = ecdheSuites
@@ -186,7 +210,7 @@ func (p *prober) probeTLS(ctx context.Context, st *startTLS) (*TLSInfo, error) {
 // readTLSBanner completes a TLS handshake and returns what the service
 // sends unprompted within BannerTimeout, or "".
 func (p *prober) readTLSBanner(ctx context.Context) string {
-	tc, err := p.handshake(ctx, nil, tlsConfig(tls.VersionTLS10, tls.VersionTLS13))
+	tc, err := p.handshake(ctx, nil, p.tlsConfig(tls.VersionTLS10, tls.VersionTLS13))
 	if err != nil {
 		return ""
 	}
@@ -206,7 +230,7 @@ func (p *prober) probeHTTP(ctx context.Context, useTLS bool) (server string, ok 
 		Close() error
 	}
 	if useTLS {
-		tc, err := p.handshake(ctx, nil, tlsConfig(tls.VersionTLS10, tls.VersionTLS13))
+		tc, err := p.handshake(ctx, nil, p.tlsConfig(tls.VersionTLS10, tls.VersionTLS13))
 		if err != nil {
 			return "", false
 		}
@@ -221,7 +245,11 @@ func (p *prober) probeHTTP(ctx context.Context, useTLS bool) (server string, ok 
 	defer conn.Close()
 
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
-	if _, err := fmt.Fprintf(conn, "GET / HTTP/1.0\r\nHost: %s\r\nUser-Agent: pqc_scanner\r\nConnection: close\r\n\r\n", p.addr); err != nil {
+	host := p.addr
+	if p.name != "" {
+		host = p.name
+	}
+	if _, err := fmt.Fprintf(conn, "GET / HTTP/1.0\r\nHost: %s\r\nUser-Agent: pqc_scanner\r\nConnection: close\r\n\r\n", host); err != nil {
 		return "", false
 	}
 	resp, err := http.ReadResponse(bufio.NewReader(conn), req)

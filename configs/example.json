@@ -4,5 +4,11 @@
     { "network": "10.0.0.0", "subnet": "255.255.255.0" },
     { "network": "172.16.10.0", "subnet": 28 }
   ],
-  "ports": [22, 443, "8000-8100", 8443]
+  "hosts": [
+    "www.example.com",
+    { "name": "api.example.com", "ports": [443, 8443] },
+    { "name": "staging.example.com", "address": "192.168.1.50" }
+  ],
+  "ports": [22, 443, "8000-8100", 8443],
+  "dns_server": "192.168.1.1"
 }

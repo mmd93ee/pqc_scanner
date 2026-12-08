@@ -34,9 +34,21 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
+// Target is a port to probe, optionally with the DNS name to use for it.
+type Target struct {
+	Addr netip.AddrPort
+	// Name, if set, is sent as the TLS server name (SNI) and HTTP Host
+	// header, and the certificate is checked against it.
+	Name string
+}
+
 // Result describes what was found on one port.
 type Result struct {
 	Addr netip.AddrPort `json:"address"`
+	// Hostname is the DNS name the port was probed as, if any.
+	Hostname string `json:"hostname,omitempty"`
+	// ReverseDNS lists the address's PTR names, if looked up.
+	ReverseDNS []string `json:"reverse_dns,omitempty"`
 	// Service is a best guess: ssh, smtp, imap, pop3, ftp, https, http,
 	// tls (TLS but not HTTP) or unknown.
 	Service string `json:"service"`
@@ -54,6 +66,7 @@ type Result struct {
 type prober struct {
 	addr string
 	port uint16
+	name string
 	opts Options
 }
 
@@ -67,10 +80,11 @@ func (p *prober) dial(ctx context.Context) (net.Conn, error) {
 	return conn, nil
 }
 
-// Probe identifies the service on ap and the encryption it supports.
-func Probe(ctx context.Context, ap netip.AddrPort, opts Options) Result {
-	p := &prober{addr: ap.String(), port: ap.Port(), opts: opts.withDefaults()}
-	r := Result{Addr: ap, Service: "unknown"}
+// Probe identifies the service on t and the encryption it supports.
+func Probe(ctx context.Context, t Target, opts Options) Result {
+	ap := t.Addr
+	p := &prober{addr: ap.String(), port: ap.Port(), name: t.Name, opts: opts.withDefaults()}
+	r := Result{Addr: ap, Hostname: t.Name, Service: "unknown"}
 
 	banner, err := p.readBanner(ctx)
 	if err != nil {
@@ -150,22 +164,22 @@ func firstLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// ProbeAll probes each address with up to concurrency probes at once and
-// returns the results in the same order as addrs.
-func ProbeAll(ctx context.Context, addrs []netip.AddrPort, opts Options, concurrency int) []Result {
+// ProbeAll probes each target with up to concurrency probes at once and
+// returns the results in the same order as targets.
+func ProbeAll(ctx context.Context, targets []Target, opts Options, concurrency int) []Result {
 	if concurrency <= 0 {
 		concurrency = 32
 	}
-	results := make([]Result, len(addrs))
+	results := make([]Result, len(targets))
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
-	for i, ap := range addrs {
+	for i, t := range targets {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			results[i] = Probe(ctx, ap, opts)
+			results[i] = Probe(ctx, t, opts)
 		}()
 	}
 	wg.Wait()

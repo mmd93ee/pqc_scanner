@@ -56,9 +56,42 @@ func (in *Instance) Close() error {
 
 // Start runs protocol on addr (host:port) following profile p.
 func Start(addr, protocol string, p *Profile) (*Instance, error) {
+	return StartVirtual(addr, protocol, p, nil)
+}
+
+// StartVirtual is like Start, but an https service also hosts the named
+// sites in vhosts. Each is chosen by the TLS server name (SNI) and HTTP
+// Host header, as a reverse proxy does, and follows its own profile with
+// a certificate for its name. Other names get profile p.
+func StartVirtual(addr, protocol string, p *Profile, vhosts map[string]*Profile) (*Instance, error) {
+	if len(vhosts) > 0 && protocol != "https" {
+		return nil, fmt.Errorf("virtual hosts need protocol https, not %s", protocol)
+	}
+	if len(vhosts) > 0 && p.Plaintext {
+		return nil, fmt.Errorf("virtual hosts need TLS; profile %s is plaintext", p.Name)
+	}
+	for name, vp := range vhosts {
+		if vp.Plaintext {
+			return nil, fmt.Errorf("virtual host %s: profile %s is plaintext; virtual hosts need TLS", name, vp.Name)
+		}
+		if _, err := vp.TLSConfigFor(name); err != nil {
+			return nil, err
+		}
+	}
 	cfg, err := p.TLSConfig()
 	if err != nil {
 		return nil, err
+	}
+	if len(vhosts) > 0 {
+		base := cfg
+		cfg = base.Clone()
+		cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			name := strings.ToLower(hello.ServerName)
+			if vp, ok := vhosts[name]; ok {
+				return vp.TLSConfigFor(name)
+			}
+			return base, nil
+		}
 	}
 	var handle func(net.Conn, *tls.Config, *Profile)
 	switch protocol {
@@ -87,7 +120,7 @@ func Start(addr, protocol string, p *Profile) (*Instance, error) {
 
 	if protocol == "https" {
 		in.http = &http.Server{
-			Handler:     httpHandler(p),
+			Handler:     httpHandler(p, vhosts),
 			ReadTimeout: connTimeout,
 			ErrorLog:    discardLog,
 		}
@@ -134,8 +167,16 @@ func Start(addr, protocol string, p *Profile) (*Instance, error) {
 	return in, nil
 }
 
-func httpHandler(p *Profile) http.Handler {
+func httpHandler(def *Profile, vhosts map[string]*Profile) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := def
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if vp, ok := vhosts[strings.ToLower(host)]; ok {
+			p = vp
+		}
 		w.Header().Set("Server", "pqc_testbed ("+p.Name+")")
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintf(w, "pqc_testbed profile %s\n%s\nScanner should report: %s\n", p.Name, p.Description, p.Expect)

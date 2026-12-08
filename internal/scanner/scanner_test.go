@@ -87,3 +87,32 @@ func TestScanNoInput(t *testing.T) {
 		t.Error("expected error for no ports")
 	}
 }
+
+func TestScanAddrs(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	open := netip.MustParseAddrPort(ln.Addr().String())
+	l2, _ := net.Listen("tcp", "127.0.0.1:0")
+	closed := netip.MustParseAddrPort(l2.Addr().String())
+	l2.Close()
+
+	got, err := New(Options{Timeout: 500 * time.Millisecond}).ScanAddrs(context.Background(), []netip.AddrPort{open, closed, open})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Addr != open {
+		t.Fatalf("got %v, want only %v (once)", got, open)
+	}
+}

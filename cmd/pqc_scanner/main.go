@@ -23,11 +23,13 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strings"
 	"time"
 
 	"github.com/mmd93ee/pqc_scanner/internal/config"
 	"github.com/mmd93ee/pqc_scanner/internal/netinfo"
 	"github.com/mmd93ee/pqc_scanner/internal/probe"
+	"github.com/mmd93ee/pqc_scanner/internal/resolve"
 	"github.com/mmd93ee/pqc_scanner/internal/scanner"
 )
 
@@ -45,7 +47,10 @@ func main() {
 
 func run(args []string) error {
 	fs := flag.NewFlagSet("pqc_scanner", flag.ContinueOnError)
-	configPath := fs.String("config", "", "path to a JSON config file listing networks and ports (default: local networks)")
+	configPath := fs.String("config", "", "path to a JSON config file listing networks, hosts and ports (default: local networks)")
+	dnsServer := fs.String("dns-server", "", "DNS server for name and reverse lookups, as ip or ip:port (default: config's dns_server, else the system resolver)")
+	dnsTimeout := fs.Duration("dns-timeout", 3*time.Second, "timeout for each DNS lookup")
+	noReverse := fs.Bool("no-reverse-dns", false, "do not look up DNS names for the addresses found")
 	timeout := fs.Duration("timeout", time.Second, "per-connection timeout for the port scan")
 	concurrency := fs.Int("concurrency", 256, "maximum connections in flight during the port scan")
 	portsOnly := fs.Bool("ports-only", false, "only list open ports; do not probe services")
@@ -72,16 +77,51 @@ func run(args []string) error {
 		return fmt.Errorf("unexpected arguments: %v", fs.Args())
 	}
 
-	networks, ports, err := targets(*configPath)
+	pl, err := loadPlan(*configPath)
 	if err != nil {
 		return err
 	}
-	if *verbose {
-		fmt.Fprintf(os.Stderr, "scanning networks %v on ports %v\n", networks, ports)
+	if *dnsServer != "" {
+		pl.dnsServer = *dnsServer
 	}
+	dnsAddr, err := config.DNSServerAddr(pl.dnsServer)
+	if err != nil {
+		return err
+	}
+	res := resolve.New(dnsAddr, *dnsTimeout)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+
+	logf := func(format string, a ...any) {
+		if *verbose {
+			fmt.Fprintf(os.Stderr, format+"\n", a...)
+		}
+	}
+
+	// Look up each host name.
+	var (
+		hostTargets []probe.Target // every name/address/port to check
+		unresolved  []probe.Result
+	)
+	for _, h := range pl.hosts {
+		addrs := []netip.Addr{h.Address}
+		if !h.Address.IsValid() {
+			var lookupErr error
+			addrs, lookupErr = res.Lookup(ctx, h.Name)
+			if lookupErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: cannot look up %s: %v\n", h.Name, lookupErr)
+				unresolved = append(unresolved, probe.Result{Hostname: h.Name, Service: "unknown", Error: "DNS lookup failed: " + lookupErr.Error()})
+				continue
+			}
+		}
+		logf("%s -> %v", h.Name, addrs)
+		for _, a := range addrs {
+			for _, port := range h.ports {
+				hostTargets = append(hostTargets, probe.Target{Addr: netip.AddrPortFrom(a, uint16(port)), Name: h.Name})
+			}
+		}
+	}
 
 	s := scanner.New(scanner.Options{
 		Timeout:     *timeout,
@@ -89,49 +129,109 @@ func run(args []string) error {
 		MaxHosts:    *maxHosts,
 		Verbose:     *verbose,
 	})
-	findings, scanErr := s.Scan(ctx, networks, ports)
-	if *verbose {
-		fmt.Fprintf(os.Stderr, "found %d open ports\n", len(findings))
-	}
 
-	if *portsOnly {
-		if *jsonOut {
-			addrs := make([]string, len(findings))
-			for i, f := range findings {
-				addrs[i] = f.Addr.String()
-			}
-			if err := writeJSON(addrs); err != nil {
-				return err
-			}
-		} else {
-			for _, f := range findings {
-				fmt.Println(f)
+	// Port scan: networks, then the hosts' addresses.
+	var targets []probe.Target
+	var scanErr error
+	if len(pl.networks) > 0 {
+		logf("scanning networks %v on ports %v", pl.networks, pl.ports)
+		findings, err := s.Scan(ctx, pl.networks, pl.ports)
+		scanErr = err
+		for _, f := range findings {
+			targets = append(targets, probe.Target{Addr: f.Addr})
+		}
+	}
+	if len(hostTargets) > 0 && scanErr == nil {
+		addrs := make([]netip.AddrPort, len(hostTargets))
+		for i, t := range hostTargets {
+			addrs[i] = t.Addr
+		}
+		findings, err := s.ScanAddrs(ctx, addrs)
+		scanErr = err
+		open := map[netip.AddrPort]bool{}
+		for _, f := range findings {
+			open[f.Addr] = true
+		}
+		for _, t := range hostTargets {
+			if open[t.Addr] {
+				targets = append(targets, t)
 			}
 		}
-		return scanErr
+	}
+	logf("found %d open ports", len(targets))
+
+	var results []probe.Result
+	if *portsOnly {
+		for _, t := range targets {
+			results = append(results, probe.Result{Addr: t.Addr, Hostname: t.Name})
+		}
+	} else {
+		logf("probing %d services", len(targets))
+		results = probe.ProbeAll(ctx, targets, probe.Options{
+			Timeout:       *probeTimeout,
+			BannerTimeout: *bannerTimeout,
+		}, *probeConcurrency)
 	}
 
-	addrs := make([]netip.AddrPort, len(findings))
-	for i, f := range findings {
-		addrs[i] = f.Addr
+	if !*noReverse && len(results) > 0 {
+		var addrs []netip.Addr
+		seen := map[netip.Addr]bool{}
+		for _, r := range results {
+			if a := r.Addr.Addr(); !seen[a] {
+				seen[a] = true
+				addrs = append(addrs, a)
+			}
+		}
+		logf("looking up reverse DNS for %d addresses", len(addrs))
+		names := res.ReverseAll(ctx, addrs, 16)
+		for i := range results {
+			results[i].ReverseDNS = names[results[i].Addr.Addr()]
+		}
 	}
-	if *verbose && len(addrs) > 0 {
-		fmt.Fprintf(os.Stderr, "probing %d services\n", len(addrs))
-	}
-	results := probe.ProbeAll(ctx, addrs, probe.Options{
-		Timeout:       *probeTimeout,
-		BannerTimeout: *bannerTimeout,
-	}, *probeConcurrency)
+	results = append(results, unresolved...)
 
-	if *jsonOut {
+	switch {
+	case *portsOnly && *jsonOut:
+		type openPort struct {
+			Addr       string   `json:"address"`
+			Hostname   string   `json:"hostname,omitempty"`
+			ReverseDNS []string `json:"reverse_dns,omitempty"`
+			Error      string   `json:"error,omitempty"`
+		}
+		out := []openPort{}
+		for _, r := range results {
+			op := openPort{Hostname: r.Hostname, ReverseDNS: r.ReverseDNS, Error: r.Error}
+			if r.Addr.IsValid() {
+				op.Addr = r.Addr.String()
+			}
+			out = append(out, op)
+		}
+		err = writeJSON(out)
+	case *portsOnly:
+		for _, r := range results {
+			if !r.Addr.IsValid() {
+				fmt.Printf("%s\terror\t%s\n", r.Hostname, r.Error)
+				continue
+			}
+			line := r.Addr.String() + "\topen"
+			if r.Hostname != "" {
+				line += "\t" + r.Hostname
+			}
+			if len(r.ReverseDNS) > 0 {
+				line += "\t(reverse DNS: " + strings.Join(r.ReverseDNS, ", ") + ")"
+			}
+			fmt.Println(line)
+		}
+	case *jsonOut:
 		if results == nil {
 			results = []probe.Result{}
 		}
-		if err := writeJSON(results); err != nil {
-			return err
-		}
-	} else {
+		err = writeJSON(results)
+	default:
 		probe.WriteText(os.Stdout, results)
+	}
+	if err != nil {
+		return err
 	}
 	if scanErr != nil {
 		return scanErr
@@ -145,27 +245,43 @@ func writeJSON(v any) error {
 	return enc.Encode(v)
 }
 
-// targets returns the networks and ports to scan: from the config file
-// if one is given, otherwise this machine's local networks and the
-// default ports.
-func targets(configPath string) ([]netip.Prefix, []int, error) {
+// plan is what to scan.
+type plan struct {
+	networks  []netip.Prefix
+	ports     []int
+	hosts     []hostPlan
+	dnsServer string
+}
+
+type hostPlan struct {
+	Name    string
+	Address netip.Addr
+	ports   []int
+}
+
+// loadPlan reads the config file if one is given; otherwise it plans a
+// scan of this machine's local networks on the default ports.
+func loadPlan(configPath string) (*plan, error) {
 	if configPath != "" {
 		cfg, err := config.Load(configPath)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		nets := make([]netip.Prefix, len(cfg.Networks))
-		for i, n := range cfg.Networks {
-			nets[i] = n.Prefix
+		pl := &plan{ports: cfg.Ports, dnsServer: cfg.DNSServer}
+		for _, n := range cfg.Networks {
+			pl.networks = append(pl.networks, n.Prefix)
 		}
-		return nets, cfg.Ports, nil
+		for _, h := range cfg.Hosts {
+			pl.hosts = append(pl.hosts, hostPlan{Name: h.Name, Address: h.Address, ports: cfg.HostPorts(h)})
+		}
+		return pl, nil
 	}
 	nets, err := netinfo.LocalIPv4Networks()
 	if err != nil {
-		return nil, nil, fmt.Errorf("finding local networks: %w", err)
+		return nil, fmt.Errorf("finding local networks: %w", err)
 	}
 	if len(nets) == 0 {
-		return nil, nil, errors.New("no local IPv4 networks found; use -config to name networks to scan")
+		return nil, errors.New("no local IPv4 networks found; use -config to name networks or hosts to scan")
 	}
-	return nets, config.DefaultPorts, nil
+	return &plan{networks: nets, ports: config.DefaultPorts}, nil
 }
