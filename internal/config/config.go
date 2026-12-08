@@ -22,7 +22,79 @@ type Config struct {
 	// Networks are the networks to scan.
 	Networks []Network `json:"networks"`
 	// Ports are the TCP ports to scan on every host.
-	Ports []int `json:"ports"`
+	Ports PortList `json:"ports"`
+}
+
+// PortList is a list of TCP ports. In JSON each entry is a port number
+// (443), a port as a string ("443"), or an inclusive range as a string
+// ("8000-8100"). Ranges are expanded when the list is read.
+type PortList []int
+
+// UnmarshalJSON reads port numbers and "start-end" ranges.
+func (pl *PortList) UnmarshalJSON(data []byte) error {
+	var entries []json.RawMessage
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return fmt.Errorf(`"ports" must be a list: %w`, err)
+	}
+	var out []int
+	for _, raw := range entries {
+		var num int
+		if err := json.Unmarshal(raw, &num); err == nil {
+			if err := checkPort(num); err != nil {
+				return err
+			}
+			out = append(out, num)
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return fmt.Errorf("invalid port entry %s: must be a number or a \"start-end\" range", raw)
+		}
+		ports, err := parsePortSpec(s)
+		if err != nil {
+			return err
+		}
+		out = append(out, ports...)
+	}
+	*pl = out
+	return nil
+}
+
+// parsePortSpec parses "443" or "8000-8100" into the ports it covers.
+func parsePortSpec(spec string) ([]int, error) {
+	s := strings.TrimSpace(spec)
+	lo, hi, isRange := strings.Cut(s, "-")
+	start, err := strconv.Atoi(strings.TrimSpace(lo))
+	if err != nil {
+		return nil, fmt.Errorf("invalid port %q", spec)
+	}
+	end := start
+	if isRange {
+		if end, err = strconv.Atoi(strings.TrimSpace(hi)); err != nil {
+			return nil, fmt.Errorf("invalid port range %q", spec)
+		}
+	}
+	if err := checkPort(start); err != nil {
+		return nil, err
+	}
+	if err := checkPort(end); err != nil {
+		return nil, err
+	}
+	if start > end {
+		return nil, fmt.Errorf("invalid port range %q: start is greater than end", spec)
+	}
+	ports := make([]int, 0, end-start+1)
+	for p := start; p <= end; p++ {
+		ports = append(ports, p)
+	}
+	return ports, nil
+}
+
+func checkPort(p int) error {
+	if p < 1 || p > 65535 {
+		return fmt.Errorf("config: port %d out of range 1-65535", p)
+	}
+	return nil
 }
 
 // Network is a network address with its subnet. In JSON it is either a
@@ -157,8 +229,8 @@ func (c *Config) Validate() error {
 		}
 	}
 	for _, p := range c.Ports {
-		if p < 1 || p > 65535 {
-			return fmt.Errorf("config: port %d out of range 1-65535", p)
+		if err := checkPort(p); err != nil {
+			return err
 		}
 	}
 	c.Ports = dedupe(c.Ports)
