@@ -109,7 +109,13 @@ func Probe(ctx context.Context, ap netip.AddrPort, opts Options) Result {
 		if err == nil {
 			r.Service = "tls"
 			r.TLS = info
-			if server, ok := p.probeHTTP(ctx, true); ok {
+			if greeting := p.readTLSBanner(ctx); greeting != "" {
+				// Mail or FTP over implicit TLS (smtps, imaps, pop3s, ftps).
+				r.Banner = firstLine(greeting)
+				if st := classify(greeting, p.port); st != nil {
+					r.Service = st.service + "s"
+				}
+			} else if server, ok := p.probeHTTP(ctx, true); ok {
 				r.Service, r.Server = "https", server
 			}
 		} else if server, ok := p.probeHTTP(ctx, false); ok {

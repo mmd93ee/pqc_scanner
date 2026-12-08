@@ -183,6 +183,20 @@ func (p *prober) probeTLS(ctx context.Context, st *startTLS) (*TLSInfo, error) {
 	return info, nil
 }
 
+// readTLSBanner completes a TLS handshake and returns what the service
+// sends unprompted within BannerTimeout, or "".
+func (p *prober) readTLSBanner(ctx context.Context) string {
+	tc, err := p.handshake(ctx, nil, tlsConfig(tls.VersionTLS10, tls.VersionTLS13))
+	if err != nil {
+		return ""
+	}
+	defer tc.Close()
+	tc.SetReadDeadline(time.Now().Add(p.opts.BannerTimeout))
+	buf := make([]byte, 1024)
+	n, _ := tc.Read(buf)
+	return string(buf[:n])
+}
+
 // probeHTTP sends a GET request (over TLS if useTLS) and reports the
 // Server header if the reply is HTTP.
 func (p *prober) probeHTTP(ctx context.Context, useTLS bool) (server string, ok bool) {

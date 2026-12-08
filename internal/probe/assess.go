@@ -36,10 +36,14 @@ func assess(r *Result) []string {
 			case "TLS 1.3":
 				tls13 = true
 			}
-			if v.Insecure {
-				add("%s negotiates insecure cipher suite %s", v.Version, v.CipherSuite)
-			} else if strings.HasPrefix(v.CipherSuite, "TLS_RSA_") {
+			rsaKex := strings.HasPrefix(v.CipherSuite, "TLS_RSA_")
+			if rsaKex {
 				add("%s negotiates %s, which uses RSA key exchange (no forward secrecy)", v.Version, v.CipherSuite)
+			}
+			// Go lists every RSA key exchange suite as insecure; only repeat
+			// the warning when the cipher itself is weak too.
+			if v.Insecure && (!rsaKex || strings.Contains(v.CipherSuite, "RC4") || strings.Contains(v.CipherSuite, "3DES")) {
+				add("%s negotiates insecure cipher suite %s", v.Version, v.CipherSuite)
 			}
 		}
 		switch {

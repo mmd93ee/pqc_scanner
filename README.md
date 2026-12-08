@@ -27,6 +27,7 @@ Scanning happens in two stages:
 2. **Probe:** for each open port, work out what is listening and what encryption it offers:
    - **Service:** SSH, SMTP, IMAP, POP3 and FTP are recognised from their greeting;
      otherwise the scanner tries TLS, then HTTP, and reports HTTP `Server` headers.
+     Mail over direct TLS is recognised from its greeting inside TLS (smtps, imaps, pop3s).
    - **TLS** (direct, or after SMTP `STARTTLS`, IMAP `STARTTLS`, POP3 `STLS` or FTP `AUTH TLS`):
      which of TLS 1.0, 1.1, 1.2 and 1.3 are accepted and the cipher suite chosen for
      each; which key exchange groups are accepted (`X25519MLKEM768`, the hybrid
@@ -98,10 +99,73 @@ Flags:
 
 Unknown fields are rejected so typos are caught.
 
+## Test services (pqc_testbed)
+
+`pqc_testbed` runs fake services on this machine so you can see what the scanner
+reports for a known setup. Each **profile** is either a good post-quantum setup or
+has one specific weakness:
+
+| Profile | What it serves | Scanner should report |
+|---------|----------------|-----------------------|
+| `pq-ok` | TLS 1.2–1.3 with X25519MLKEM768; SSH with mlkem768x25519 and sntrup761x25519 | post-quantum key exchange; only the certificate note |
+| `no-pq-kex` | TLS 1.3 without X25519MLKEM768; SSH with classical key exchange only | "No post-quantum key exchange" |
+| `tls12-only` | TLS 1.2 at most | "TLS 1.3 is not supported" |
+| `legacy-tls` | TLS 1.0 and 1.1 enabled; SSH with SHA-1 key exchange and CBC ciphers | "TLS 1.0 is enabled", "TLS 1.1 is enabled", SSH weak ciphers |
+| `rsa-kex` | TLS 1.2 with RSA key exchange | "uses RSA key exchange (no forward secrecy)" |
+| `weak-cipher` | TLS 1.2 with 3DES; SSH with 3DES and AES-CBC | "insecure cipher suite", SSH weak ciphers |
+| `weak-cert` | 1024-bit RSA certificate signed with SHA-1 | "only 1024 bits", "weak algorithm SHA1-RSA" |
+| `expired-cert` | certificate that expired a year ago | "Certificate expired" |
+| `plaintext` | HTTP instead of HTTPS, no STARTTLS, plain text on TLS ports | "Unencrypted HTTP", "STARTTLS is not offered" |
+
+Every TLS profile serves a classical (ECDSA or RSA) certificate, so the scanner
+always notes that the certificate is not quantum-safe: post-quantum certificates
+are not in general use yet.
+
+By default a profile runs on the standard ports: 21 ftp, 22 ssh, 25 smtp,
+110 pop3, 143 imap, 443 https, 465 smtps, 587 smtp, 636 tls (like LDAPS),
+993 imaps, 995 pop3s and 8443 https. The mail and FTP services offer STARTTLS
+(or STLS / AUTH TLS) except in `plaintext`. The SSH service only sends its
+algorithm list; it does not complete a login.
+
+```bash
+make testbed
+./bin/pqc_testbed -list                                   # profiles, protocols, ports
+./bin/pqc_testbed -profile pq-ok -port-offset 10000 \
+    -write-config testbed.json                            # 443 -> 10443, etc.
+./bin/pqc_scanner -config testbed.json                    # in another terminal
+```
+
+Ports below 1024 need root on Linux, so use `-port-offset` (or `sudo`). Ports
+that are already in use, such as a real SSH server on 22, are skipped with a warning.
+
+Other ways to run it:
+
+```bash
+# Every profile at once: profile N gets https, ssh and smtp on base+10N, +1, +2
+./bin/pqc_testbed -matrix 20000 -write-config matrix.json
+
+# Pick ports, protocols and profiles yourself: port=protocol[:profile]
+./bin/pqc_testbed -serve 9443=https:legacy-tls,9022=ssh:pq-ok,9025=smtp:plaintext
+```
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `-profile` | `pq-ok` | profile for the standard ports, and for `-serve` entries without one |
+| `-port-offset` | `0` | add this to every standard port |
+| `-serve` | (none) | run only these services: `port=protocol[:profile],...` |
+| `-matrix` | (none) | run every profile at once from this base port |
+| `-listen` | `127.0.0.1` | address to listen on |
+| `-write-config` | (none) | write a pqc_scanner config for the running services |
+| `-list` | off | list profiles, protocols and standard ports |
+
+The test suite starts every profile on every protocol and checks the scanner's
+findings against the table above (`internal/testbed/testbed_test.go`).
+
 ## Development
 
 ```bash
-make test   # run tests with the race detector
+make test        # run all tests with the race detector
+make test-short  # skip the slow every-profile testbed run
 make vet    # static checks
 make fmt    # format code
 ```
@@ -109,10 +173,12 @@ make fmt    # format code
 ## Layout
 
 ```
-cmd/pqc_scanner/    CLI entry point
+cmd/pqc_scanner/    scanner CLI
+cmd/pqc_testbed/    test services CLI
 internal/config/    JSON config loading and validation
 internal/netinfo/   local network discovery
 internal/probe/     service identification and TLS/SSH inspection
+internal/testbed/   fake services and profiles for testing
 internal/scanner/   host enumeration and TCP port scanning
 configs/            example config
 ```
